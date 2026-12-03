@@ -83,7 +83,9 @@ const money = (n: number, currency: string) => `${currency === 'USD' ? '$' : '�
 export default function AdminTimeOffPage() {
   const { hubUser } = useAuth();
   const { isDemo } = useDemo();
-  const isOwner = isDemo ? true : hubUser?.role === 'owner';
+  // HR/admin (Francis Yu) is the leave approver and decides directly — the old
+  // "HR forwards to owner (Fretz) for final approval" step was removed Dec 2026
+  // at FS's request. Anyone who can open this admin page can approve/reject.
 
   const [tab, setTab] = useState<'requests' | 'blackouts' | 'balances'>('requests');
   const [balances, setBalances] = useState<any[]>([]);
@@ -115,7 +117,10 @@ export default function AdminTimeOffPage() {
       .from('hub_time_off')
       .select('*, hub_users!contractor_id(full_name, avatar_url, department, start_date, work_days, annual_pto_days, annual_sick_days, currency, payment_type)')
       .order('created_at', { ascending: false });
-    if (statusFilter !== 'all') q = q.eq('status', statusFilter);
+    // 'forwarded' is a legacy status from the old HR→owner step; those rows
+    // still need a decision, so they live in the Pending queue.
+    if (statusFilter === 'pending') q = q.in('status', ['pending', 'forwarded']);
+    else if (statusFilter !== 'all') q = q.eq('status', statusFilter);
     const { data } = await q;
     setRequests((data as HubTimeOff[]) ?? []);
     setLoading(false);
@@ -160,7 +165,9 @@ export default function AdminTimeOffPage() {
 
   useEffect(() => {
     if (isDemo) {
-      const filtered = statusFilter === 'all' ? DEMO_TIME_OFF : DEMO_TIME_OFF.filter(r => r.status === statusFilter);
+      const filtered = statusFilter === 'all' ? DEMO_TIME_OFF
+        : statusFilter === 'pending' ? DEMO_TIME_OFF.filter(r => r.status === 'pending' || r.status === 'forwarded')
+        : DEMO_TIME_OFF.filter(r => r.status === statusFilter);
       setRequests(filtered);
       setLoading(false);
       return;
@@ -226,30 +233,8 @@ export default function AdminTimeOffPage() {
     setHrNotes(r.hr_notes || r.admin_notes || '');
   };
 
-  // HR forwards to owner
-  const forwardToOwner = async () => {
-    if (!selected) return;
-    setUpdating(true);
-    const { error } = await supabase.from('hub_time_off').update({
-      status: 'forwarded',
-      hr_notes: hrNotes,
-      admin_notes: hrNotes,
-      forwarded_to_owner: true,
-    }).eq('id', selected.id);
-    if (error) {
-      console.error('forwardToOwner failed', error);
-      alert('Could not forward this request. Please try again.');
-      setUpdating(false);
-      return;
-    }
-    logAudit({ actor_id: hubUser?.id, actor_name: hubUser?.full_name, action: 'update', entity_type: 'time_off', entity_id: String(selected.id), description: `Forwarded ${selected.type} request from ${(selected as any).hub_users?.full_name} to owner` });
-    setUpdating(false);
-    setSelected(null);
-    fetchRequests();
-  };
-
-  // Owner approves/rejects
-  const ownerDecide = async (status: 'approved' | 'rejected') => {
+  // HR/admin approves/rejects
+  const decide = async (status: 'approved' | 'rejected') => {
     if (!selected) return;
     setUpdating(true);
     const { error } = await supabase.from('hub_time_off').update({
@@ -258,7 +243,7 @@ export default function AdminTimeOffPage() {
       hr_notes: hrNotes,
     }).eq('id', selected.id);
     if (error) {
-      console.error('ownerDecide failed', error);
+      console.error('decide failed', error);
       alert(`Could not ${status === 'approved' ? 'approve' : 'reject'} this request. Please try again.`);
       setUpdating(false);
       return;
@@ -297,23 +282,8 @@ export default function AdminTimeOffPage() {
     fetchBlackouts();
   };
 
-  // Non-owners can't finalize in bulk — they forward the selected requests to the
-  // owner, mirroring the single-item HR→owner workflow.
-  const bulkForward = async () => {
-    if (selectedIds.size === 0) return;
-    setBulkUpdating(true);
-    await supabase.from('hub_time_off')
-      .update({ status: 'forwarded', forwarded_to_owner: true })
-      .in('id', Array.from(selectedIds));
-    logAudit({ actor_id: hubUser?.id, actor_name: hubUser?.full_name, action: 'update', entity_type: 'time_off', description: `Bulk forwarded ${selectedIds.size} leave request(s) to owner` });
-    setSelectedIds(new Set());
-    setBulkUpdating(false);
-    fetchRequests();
-  };
-
   const bulkDecide = async (status: 'approved' | 'rejected') => {
     if (selectedIds.size === 0) return;
-    if (!isOwner) return; // safety: only the owner finalizes
     setBulkUpdating(true);
     await supabase.from('hub_time_off').update({ status, admin_notes: null }).in('id', Array.from(selectedIds));
     logAudit({ actor_id: hubUser?.id, actor_name: hubUser?.full_name, action: status === 'approved' ? 'approve' : 'reject', entity_type: 'time_off', description: `Bulk ${status} ${selectedIds.size} leave request(s)` });
@@ -352,7 +322,7 @@ export default function AdminTimeOffPage() {
     }
   };
 
-  const filterTabs = ['pending', 'forwarded', 'approved', 'rejected', 'all'];
+  const filterTabs = ['pending', 'approved', 'rejected', 'all'];
 
   return (
     <AdminLayout title="Time Off">
@@ -398,42 +368,17 @@ export default function AdminTimeOffPage() {
             {selectedIds.size > 0 && (
               <div className="flex items-center gap-3 px-4 py-2.5 bg-[#111827] rounded-xl">
                 <span className="text-xs text-white/60 flex-1">{selectedIds.size} selected</span>
-                {isOwner ? (
-                  <>
-                    <button onClick={() => bulkDecide('approved')} disabled={bulkUpdating}
-                      className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-emerald-500 text-white rounded-lg hover:bg-emerald-600 disabled:opacity-50 cursor-pointer transition-colors">
-                      <i className="ri-check-line"></i> Approve All
-                    </button>
-                    <button onClick={() => bulkDecide('rejected')} disabled={bulkUpdating}
-                      className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-rose-500 text-white rounded-lg hover:bg-rose-600 disabled:opacity-50 cursor-pointer transition-colors">
-                      <i className="ri-close-line"></i> Reject All
-                    </button>
-                  </>
-                ) : (
-                  <button onClick={bulkForward} disabled={bulkUpdating}
-                    className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-purple-500 text-white rounded-lg hover:bg-purple-600 disabled:opacity-50 cursor-pointer transition-colors">
-                    <i className="ri-send-plane-line"></i> Forward All to Owner
-                  </button>
-                )}
+                <button onClick={() => bulkDecide('approved')} disabled={bulkUpdating}
+                  className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-emerald-500 text-white rounded-lg hover:bg-emerald-600 disabled:opacity-50 cursor-pointer transition-colors">
+                  <i className="ri-check-line"></i> Approve All
+                </button>
+                <button onClick={() => bulkDecide('rejected')} disabled={bulkUpdating}
+                  className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-rose-500 text-white rounded-lg hover:bg-rose-600 disabled:opacity-50 cursor-pointer transition-colors">
+                  <i className="ri-close-line"></i> Reject All
+                </button>
                 <button onClick={() => setSelectedIds(new Set())} className="text-white/40 hover:text-white cursor-pointer transition-colors">
                   <i className="ri-close-line text-sm"></i>
                 </button>
-              </div>
-            )}
-
-            {/* Forwarded banner for owner */}
-            {isOwner && statusFilter !== 'forwarded' && requests.filter((r) => r.status === 'forwarded').length > 0 && (
-              <div
-                className="flex items-center justify-between p-3 bg-purple-50 border border-purple-100 rounded-xl cursor-pointer"
-                onClick={() => setStatusFilter('forwarded')}
-              >
-                <div className="flex items-center gap-2">
-                  <i className="ri-send-plane-line text-purple-500 text-sm"></i>
-                  <p className="text-xs font-medium text-purple-700">
-                    {requests.filter((r) => r.status === 'forwarded').length} request{requests.filter((r) => r.status === 'forwarded').length !== 1 ? 's' : ''} forwarded to you for approval
-                  </p>
-                </div>
-                <span className="text-xs text-purple-500 font-medium">Review →</span>
               </div>
             )}
 
@@ -500,7 +445,7 @@ export default function AdminTimeOffPage() {
                           <td className="px-4 py-3.5">
                             <button onClick={() => openReview(r)}
                               className="text-xs text-gray-500 hover:text-[#1c2b3a] cursor-pointer transition-colors font-medium whitespace-nowrap">
-                              {r.status === 'forwarded' && isOwner ? 'Decide' : 'Review'}
+                              {r.status === 'pending' || r.status === 'forwarded' ? 'Decide' : 'Review'}
                             </button>
                           </td>
                         </tr>
@@ -750,43 +695,23 @@ export default function AdminTimeOffPage() {
 
               <div className="space-y-1">
                 <label className="text-xs font-medium text-gray-700">
-                  {isOwner ? 'Notes (visible to employee)' : 'HR Notes (forwarded to owner)'}
+                  Notes (visible to employee)
                 </label>
                 <textarea value={hrNotes} onChange={(e) => setHrNotes(e.target.value)} rows={3}
-                  placeholder={isOwner ? 'Add notes for the employee...' : 'Add notes before forwarding to owner...'}
+                  placeholder="Add notes for the employee..."
                   className="w-full px-3 py-2 text-sm border border-gray-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#1c2b3a]/30 focus:border-[#1c2b3a] resize-none" />
               </div>
 
-              {/* Action buttons based on role + status */}
-              {isOwner ? (
-                // Owner can approve/reject forwarded requests
-                <div className="flex gap-2">
-                  <button onClick={() => ownerDecide('approved')} disabled={updating || selected.status === 'approved'}
-                    className="flex-1 py-2.5 text-sm bg-emerald-500 text-white rounded-lg font-medium hover:bg-emerald-600 disabled:opacity-40 cursor-pointer transition-colors whitespace-nowrap">
-                    Approve
-                  </button>
-                  <button onClick={() => ownerDecide('rejected')} disabled={updating || selected.status === 'rejected'}
-                    className="flex-1 py-2.5 text-sm bg-rose-500 text-white rounded-lg font-medium hover:bg-rose-600 disabled:opacity-40 cursor-pointer transition-colors whitespace-nowrap">
-                    Reject
-                  </button>
-                </div>
-              ) : (
-                // HR/Admin forwards to owner
-                <div className="space-y-2">
-                  {selected.status === 'forwarded' ? (
-                    <div className="flex items-center gap-2 p-3 bg-purple-50 border border-purple-100 rounded-lg">
-                      <i className="ri-check-line text-purple-500 text-sm"></i>
-                      <p className="text-xs text-purple-700">Forwarded to owner for final approval.</p>
-                    </div>
-                  ) : (
-                    <button onClick={forwardToOwner} disabled={updating}
-                      className="w-full py-2.5 text-sm bg-[#111827] text-white rounded-lg font-medium hover:bg-gray-800 disabled:opacity-40 cursor-pointer transition-colors flex items-center justify-center gap-2 whitespace-nowrap">
-                      <i className="ri-send-plane-line text-sm"></i>
-                      Forward to Owner for Approval
-                    </button>
-                  )}
-                </div>
-              )}
+              <div className="flex gap-2">
+                <button onClick={() => decide('approved')} disabled={updating || selected.status === 'approved'}
+                  className="flex-1 py-2.5 text-sm bg-emerald-500 text-white rounded-lg font-medium hover:bg-emerald-600 disabled:opacity-40 cursor-pointer transition-colors whitespace-nowrap">
+                  Approve
+                </button>
+                <button onClick={() => decide('rejected')} disabled={updating || selected.status === 'rejected'}
+                  className="flex-1 py-2.5 text-sm bg-rose-500 text-white rounded-lg font-medium hover:bg-rose-600 disabled:opacity-40 cursor-pointer transition-colors whitespace-nowrap">
+                  Reject
+                </button>
+              </div>
             </div>
           </div>
         </div>

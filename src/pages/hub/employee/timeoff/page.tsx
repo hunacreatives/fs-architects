@@ -3,11 +3,13 @@ import ContractorLayout from '@/pages/hub/components/ContractorLayout';
 import { useAuth } from '@/contexts/AuthContext';
 import { supabase } from '@/lib/supabase';
 import { HubTimeOff } from '@/lib/types';
+import {
+  allowanceOf, creditTotals, fetchLeaveAdjustments, leaveDaysUsed, signedDays, workingDaysBetween,
+  type LeaveAdjustment,
+} from '@/lib/leaveBalance';
 
-// Annual leave allowances default to these but are overridden per employee by
-// their profile's annual_pto_days / annual_sick_days (set by admin).
-const DEFAULT_VL = 15;
-const DEFAULT_SL = 10;
+// Balance = the yearly allowance HR sets on the profile (annual_pto_days /
+// annual_sick_days) + credits HR adds or removes for the year − approved leave.
 // VL and SL carry no filing restrictions — no tenure gate, no advance notice,
 // no consecutive-day cap, no blackout block. The only limit is the employee's
 // annual allowance, which HR/admin sets per person on their profile.
@@ -52,27 +54,12 @@ const statusLabels: Record<string, string> = {
 };
 
 const today = () => new Date().toISOString().split('T')[0];
-const WEEKDAY_TOKENS = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
-const DEFAULT_WORK_DAYS = ['mon', 'tue', 'wed', 'thu', 'fri'];
-
-// Count scheduled work days in an inclusive range, skipping rest days. Leave is
-// measured in working days, so a request spanning a weekend must not over-deduct.
-const workingDaysBetween = (start: string, end: string, workDays?: string[] | null) => {
-  const set = new Set((workDays && workDays.length ? workDays : DEFAULT_WORK_DAYS).map((d) => d.toLowerCase()));
-  const s = new Date(start + 'T12:00:00');
-  const e = new Date(end + 'T12:00:00');
-  if (isNaN(s.getTime()) || isNaN(e.getTime()) || e < s) return 0;
-  let count = 0;
-  for (const d = new Date(s); d <= e; d.setDate(d.getDate() + 1)) {
-    if (set.has(WEEKDAY_TOKENS[d.getDay()])) count++;
-  }
-  return count;
-};
 
 export default function ContractorTimeOffPage() {
   const { user } = useAuth();
   const [requests, setRequests] = useState<HubTimeOff[]>([]);
   const [blackouts, setBlackouts] = useState<{ start_date: string; end_date: string; reason?: string }[]>([]);
+  const [credits, setCredits] = useState<LeaveAdjustment[]>([]);
   const [loading, setLoading] = useState(true);
   const [showModal, setShowModal] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -88,12 +75,14 @@ export default function ContractorTimeOffPage() {
   const fetchAll = async () => {
     if (!user) return;
     setLoading(true);
-    const [{ data: leaves }, { data: bd }] = await Promise.all([
+    const [{ data: leaves }, { data: bd }, adj] = await Promise.all([
       supabase.from('hub_time_off').select('*').eq('contractor_id', user.id).order('created_at', { ascending: false }),
       supabase.from('hub_blackout_dates').select('start_date, end_date, reason').gte('end_date', today()),
+      fetchLeaveAdjustments(new Date().getFullYear(), [user.id]),
     ]);
     setRequests((leaves as HubTimeOff[]) ?? []);
     setBlackouts(bd ?? []);
+    setCredits((adj[user.id] || []).filter((r) => r.kind === 'credit'));
     setLoading(false);
   };
 
@@ -105,15 +94,12 @@ export default function ContractorTimeOffPage() {
     (r) => r.status === 'approved' && new Date(r.start_date).getFullYear() === year
   );
   const workDays = (user as any)?.work_days as string[] | undefined;
-  // Per-employee allowance from their profile, falling back to company defaults.
-  const ptoLimit = Number((user as any)?.annual_pto_days ?? DEFAULT_VL);
-  const sickLimit = Number((user as any)?.annual_sick_days ?? DEFAULT_SL);
-  const ptoUsed = approvedThisYear
-    .filter((r) => r.type === 'pto' || r.type === 'vacation')
-    .reduce((sum, r) => sum + (r.half_day ? 0.5 : workingDaysBetween(r.start_date, r.end_date, workDays)), 0);
-  const sickUsed = approvedThisYear
-    .filter((r) => r.type === 'sick')
-    .reduce((sum, r) => sum + (r.half_day ? 0.5 : workingDaysBetween(r.start_date, r.end_date, workDays)), 0);
+  // Per-employee allowance from their profile plus this year's HR credits.
+  const allowance = allowanceOf(user as any);
+  const credit = creditTotals(credits);
+  const ptoLimit = allowance.vl + credit.vl;
+  const sickLimit = allowance.sl + credit.sl;
+  const { vl: ptoUsed, sl: sickUsed } = leaveDaysUsed(approvedThisYear, workDays);
   const ptoLeft = Math.max(0, ptoLimit - ptoUsed);
   const sickLeft = Math.max(0, sickLimit - sickUsed);
 
@@ -220,6 +206,20 @@ export default function ContractorTimeOffPage() {
             <p className="text-2xl font-bold text-rose-400">{sickUsed}<span className="text-sm font-normal text-gray-300">/{sickLimit}</span></p>
           </div>
         </div>
+
+        {/* Credits HR added or removed this year, so a changed total isn't a mystery */}
+        {credits.length > 0 && (
+          <div className="bg-white border border-gray-100 rounded-xl p-4 space-y-1">
+            <p className="text-xs font-semibold text-gray-500 flex items-center gap-1.5"><i className="ri-add-circle-line"></i>Leave credits from HR this year</p>
+            {credits.map((c) => (
+              <p key={c.id} className="text-xs text-gray-500">
+                <span className={`font-semibold ${c.days > 0 ? 'text-emerald-600' : 'text-rose-600'}`}>{signedDays(Number(c.days))} {c.leave_type.toUpperCase()}</span>
+                {' · '}{c.reason}
+                <span className="text-gray-300"> · {new Date(c.created_at).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })}</span>
+              </p>
+            ))}
+          </div>
+        )}
 
         {/* Blackout notices */}
         {blackouts.length > 0 && (

@@ -9,6 +9,10 @@ import { logAudit } from '@/lib/audit';
 import { DEMO_TIME_OFF } from '@/lib/demoData';
 import { fetchUserFinanceMap } from '@/lib/userFinance';
 import { isPaidLeaveType } from '@/lib/payrollUtils';
+import {
+  allowanceOf, creditTotals, fetchLeaveAdjustments, leaveDaysUsed, signedDays, workingDaysBetween,
+  type LeaveAdjustment, type LeaveKind,
+} from '@/lib/leaveBalance';
 
 const typeLabels: Record<string, string> = {
   pto: 'Vacation (VL)', vacation: 'Vacation (VL)', sick: 'Sick (SL)',
@@ -42,24 +46,6 @@ const statusLabels: Record<string, string> = {
   pending: 'Pending', forwarded: 'Forwarded', approved: 'Approved', rejected: 'Rejected',
 };
 
-const WEEKDAY_TOKENS = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
-const DEFAULT_WORK_DAYS = ['mon', 'tue', 'wed', 'thu', 'fri'];
-
-// Count scheduled work days in an inclusive range, skipping the employee's rest
-// days (weekends or whatever their work_days exclude). DOLE leave entitlements are
-// measured in working days, so a leave spanning a weekend must not over-deduct.
-const workingDaysBetween = (start: string, end: string, workDays?: string[] | null) => {
-  const set = new Set((workDays && workDays.length ? workDays : DEFAULT_WORK_DAYS).map((d) => d.toLowerCase()));
-  const s = new Date(start + 'T12:00:00');
-  const e = new Date(end + 'T12:00:00');
-  if (isNaN(s.getTime()) || isNaN(e.getTime()) || e < s) return 0;
-  let count = 0;
-  for (const d = new Date(s); d <= e; d.setDate(d.getDate() + 1)) {
-    if (set.has(WEEKDAY_TOKENS[d.getDay()])) count++;
-  }
-  return count;
-};
-
 const MONTHS_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 // Semi-monthly pay periods (1–15, 16–end) a date range touches, as short labels.
 const payPeriodsSpanned = (start: string, end: string): string[] => {
@@ -78,6 +64,14 @@ const payPeriodsSpanned = (start: string, end: string): string[] => {
   return labels;
 };
 
+// One employee's row on the Leave Balances tab. Totals = allowance + this year's credits.
+type BalanceRow = {
+  id: string; full_name: string; avatar_url: string | null; department: string | null; role: string;
+  vlAllowance: number; slAllowance: number; vlCredit: number; slCredit: number;
+  vlTotal: number; slTotal: number; ptoUsed: number; sickUsed: number; ptoLeft: number; sickLeft: number;
+  history: LeaveAdjustment[];
+};
+
 const money = (n: number, currency: string) => `${currency === 'USD' ? '$' : '₱'}${Math.round(n).toLocaleString()}`;
 
 export default function AdminTimeOffPage() {
@@ -88,8 +82,16 @@ export default function AdminTimeOffPage() {
   // at FS's request. Anyone who can open this admin page can approve/reject.
 
   const [tab, setTab] = useState<'requests' | 'blackouts' | 'balances'>('requests');
-  const [balances, setBalances] = useState<any[]>([]);
+  const [balances, setBalances] = useState<BalanceRow[]>([]);
   const [balancesLoading, setBalancesLoading] = useState(false);
+  const [names, setNames] = useState<Record<string, string>>({});
+  // Leave credits modal (edit allowance / add credits / history) for one employee
+  const [managingId, setManagingId] = useState<string | null>(null);
+  const [allowanceForm, setAllowanceForm] = useState({ vl: '', sl: '' });
+  const [creditForm, setCreditForm] = useState<{ type: LeaveKind; sign: 1 | -1; days: string; reason: string }>({ type: 'vl', sign: 1, days: '', reason: '' });
+  const [creditSaving, setCreditSaving] = useState<null | 'allowance' | 'credit' | number>(null);
+  const [creditError, setCreditError] = useState('');
+  const managing = balances.find((b) => b.id === managingId) || null;
   const [requests, setRequests] = useState<HubTimeOff[]>([]);
   const [statusFilter, setStatusFilter] = useState('pending');
   const [loading, setLoading] = useState(true);
@@ -131,15 +133,20 @@ export default function AdminTimeOffPage() {
     setBlackouts(data ?? []);
   };
 
-  const fetchBalances = async () => {
-    setBalancesLoading(true);
+  const fetchBalances = async (quiet = false) => {
+    if (!quiet) setBalancesLoading(true);
     const year = new Date().getFullYear();
     const yearStart = `${year}-01-01`;
     const yearEnd = `${year}-12-31`;
 
-    const [usersRes, leavesRes] = await Promise.all([
-      supabase.from('hub_users').select('id, full_name, avatar_url, department, start_date, annual_pto_days, annual_sick_days, work_days').eq('status', 'active').eq('role', 'contractor').neq('is_developer', true),
+    // Everyone who files leave: employees plus admin/HR staff (Francis Yu included).
+    // Developer and test accounts stay out.
+    const [usersRes, leavesRes, adjByUser, namesRes] = await Promise.all([
+      supabase.from('hub_users').select('id, full_name, role, avatar_url, department, start_date, annual_pto_days, annual_sick_days, work_days')
+        .eq('status', 'active').in('role', ['contractor', 'admin', 'hr']).neq('is_developer', true).order('full_name'),
       supabase.from('hub_time_off').select('contractor_id, type, status, start_date, end_date, half_day').gte('start_date', yearStart).lte('start_date', yearEnd).eq('status', 'approved'),
+      fetchLeaveAdjustments(year),
+      supabase.from('hub_users').select('id, full_name'),
     ]);
 
     const leavesByUser: Record<string, any[]> = {};
@@ -148,19 +155,105 @@ export default function AdminTimeOffPage() {
       leavesByUser[l.contractor_id].push(l);
     }
 
-    const result = (usersRes.data || []).map((u: any) => {
-      const ptoLimit = u.annual_pto_days ?? 15;
-      const sickLimit = u.annual_sick_days ?? 10;
-      const leaves = leavesByUser[u.id] || [];
-      const ptoUsed = leaves.filter((l: any) => l.type === 'pto' || l.type === 'vacation')
-        .reduce((s: number, l: any) => s + (l.half_day ? 0.5 : workingDaysBetween(l.start_date, l.end_date, u.work_days)), 0);
-      const sickUsed = leaves.filter((l: any) => l.type === 'sick')
-        .reduce((s: number, l: any) => s + (l.half_day ? 0.5 : workingDaysBetween(l.start_date, l.end_date, u.work_days)), 0);
-      return { ...u, ptoUsed, sickUsed, ptoLimit, sickLimit, ptoLeft: Math.max(0, ptoLimit - ptoUsed), sickLeft: Math.max(0, sickLimit - sickUsed) };
-    });
+    const result: BalanceRow[] = (usersRes.data || [])
+      .filter((u: any) => !(u.full_name || '').toLowerCase().includes('testing'))
+      .map((u: any) => {
+        const allowance = allowanceOf(u);
+        const history = adjByUser[u.id] || [];
+        const credit = creditTotals(history);
+        const used = leaveDaysUsed(leavesByUser[u.id] || [], u.work_days);
+        const vlTotal = allowance.vl + credit.vl;
+        const slTotal = allowance.sl + credit.sl;
+        return {
+          id: u.id, full_name: u.full_name, avatar_url: u.avatar_url ?? null, department: u.department ?? null, role: u.role,
+          vlAllowance: allowance.vl, slAllowance: allowance.sl, vlCredit: credit.vl, slCredit: credit.sl,
+          vlTotal, slTotal, ptoUsed: used.vl, sickUsed: used.sl,
+          // Left can go negative when leave was approved past the balance — shown in red so HR can fix it.
+          ptoLeft: vlTotal - used.vl, sickLeft: slTotal - used.sl,
+          history,
+        };
+      });
 
+    const nameMap: Record<string, string> = {};
+    for (const n of namesRes.data || []) nameMap[n.id] = n.full_name;
+    setNames(nameMap);
     setBalances(result);
     setBalancesLoading(false);
+  };
+
+  const openManage = (b: BalanceRow) => {
+    setManagingId(b.id);
+    setAllowanceForm({ vl: String(b.vlAllowance), sl: String(b.slAllowance) });
+    setCreditForm({ type: 'vl', sign: 1, days: '', reason: '' });
+    setCreditError('');
+  };
+
+  // Yearly allowance: goes through set_leave_allowance() so HR can change just these two numbers.
+  const saveAllowance = async () => {
+    if (!managing) return;
+    const vl = Number(allowanceForm.vl), sl = Number(allowanceForm.sl);
+    if (!Number.isInteger(vl) || !Number.isInteger(sl) || vl < 0 || sl < 0 || vl > 365 || sl > 365) {
+      setCreditError('Allowances must be whole days between 0 and 365.');
+      return;
+    }
+    setCreditSaving('allowance');
+    setCreditError('');
+    const changes: { type: LeaveKind; from: number; to: number }[] = [];
+    if (vl !== managing.vlAllowance) changes.push({ type: 'vl', from: managing.vlAllowance, to: vl });
+    if (sl !== managing.slAllowance) changes.push({ type: 'sl', from: managing.slAllowance, to: sl });
+    for (const c of changes) {
+      const { error } = await supabase.rpc('set_leave_allowance', { p_user_id: managing.id, p_type: c.type, p_days: c.to });
+      if (error) { setCreditError(error.message); setCreditSaving(null); return; }
+      logAudit({
+        actor_id: hubUser?.id, actor_name: hubUser?.full_name, action: 'leave_allowance_changed',
+        entity_type: 'hub_users', entity_id: managing.id,
+        description: `${managing.full_name}: yearly ${c.type.toUpperCase()} allowance ${c.from} → ${c.to} days`,
+      }).catch(() => {});
+    }
+    await fetchBalances(true);
+    setCreditSaving(null);
+  };
+
+  const addCredit = async () => {
+    if (!managing || !hubUser) return;
+    const n = Number(creditForm.days);
+    if (!creditForm.days || !isFinite(n) || n <= 0 || n > 365 || Math.round(n * 2) !== n * 2) {
+      setCreditError('Enter days in whole or half days, e.g. 1, 2 or 0.5.');
+      return;
+    }
+    if (!creditForm.reason.trim()) { setCreditError('Add a reason so the employee knows why.'); return; }
+    const days = n * creditForm.sign;
+    setCreditSaving('credit');
+    setCreditError('');
+    const { error } = await supabase.from('hub_leave_adjustments').insert({
+      user_id: managing.id, year: new Date().getFullYear(), leave_type: creditForm.type, kind: 'credit',
+      days, reason: creditForm.reason.trim(), created_by: hubUser.id,
+    });
+    if (error) { setCreditError(error.message); setCreditSaving(null); return; }
+    logAudit({
+      actor_id: hubUser.id, actor_name: hubUser.full_name, action: 'leave_credit_added',
+      entity_type: 'hub_users', entity_id: managing.id,
+      description: `${managing.full_name}: ${signedDays(days)} ${creditForm.type.toUpperCase()} — ${creditForm.reason.trim()}`,
+    }).catch(() => {});
+    setCreditForm({ type: creditForm.type, sign: 1, days: '', reason: '' });
+    await fetchBalances(true);
+    setCreditSaving(null);
+  };
+
+  const removeCredit = async (a: LeaveAdjustment) => {
+    if (!managing) return;
+    if (!window.confirm(`Remove ${signedDays(Number(a.days))} ${a.leave_type.toUpperCase()} (${a.reason})?`)) return;
+    setCreditSaving(a.id);
+    setCreditError('');
+    const { error } = await supabase.from('hub_leave_adjustments').delete().eq('id', a.id);
+    if (error) { setCreditError(error.message); setCreditSaving(null); return; }
+    logAudit({
+      actor_id: hubUser?.id, actor_name: hubUser?.full_name, action: 'leave_credit_removed',
+      entity_type: 'hub_users', entity_id: managing.id,
+      description: `${managing.full_name}: removed ${signedDays(Number(a.days))} ${a.leave_type.toUpperCase()} — ${a.reason}`,
+    }).catch(() => {});
+    await fetchBalances(true);
+    setCreditSaving(null);
   };
 
   useEffect(() => {
@@ -190,7 +283,7 @@ export default function AdminTimeOffPage() {
     const wd = days(selected);
     const year = new Date(selected.start_date + 'T12:00:00').getFullYear();
     (async () => {
-      const [finMap, ownLeaves, teamLeaves] = await Promise.all([
+      const [finMap, ownLeaves, teamLeaves, adj] = await Promise.all([
         fetchUserFinanceMap([cid]).catch(() => ({} as any)),
         supabase.from('hub_time_off').select('type, start_date, end_date, half_day')
           .eq('contractor_id', cid).eq('status', 'approved')
@@ -198,6 +291,7 @@ export default function AdminTimeOffPage() {
         supabase.from('hub_time_off').select('start_date, end_date, hub_users!contractor_id(full_name)')
           .eq('status', 'approved').neq('contractor_id', cid)
           .lte('start_date', selected.end_date).gte('end_date', selected.start_date),
+        fetchLeaveAdjustments(year, [cid]),
       ]);
       if (cancelled) return;
       const fin = (finMap as any)[cid] || {};
@@ -207,12 +301,9 @@ export default function AdminTimeOffPage() {
       // hourly → hourly_rate × 8 paid hours.
       const dailyRate = isFixed ? (Number(fin.monthly_rate) || 0) / 22 : (Number(fin.hourly_rate) || 0) * 8;
       const currency = fin.currency || u?.currency || 'PHP';
-      let vlUsed = 0, slUsed = 0;
-      for (const l of ownLeaves.data || []) {
-        const d = l.half_day ? 0.5 : workingDaysBetween(l.start_date, l.end_date, u?.work_days);
-        if (l.type === 'pto' || l.type === 'vacation') vlUsed += d;
-        else if (l.type === 'sick') slUsed += d;
-      }
+      const { vl: vlUsed, sl: slUsed } = leaveDaysUsed(ownLeaves.data || [], u?.work_days);
+      const allowance = allowanceOf(u);
+      const credit = creditTotals(adj[cid] || []);
       const teamOverlap = (teamLeaves.data || []).map((t: any) => ({
         name: t.hub_users?.full_name || 'Someone', start: t.start_date, end: t.end_date,
       }));
@@ -221,7 +312,7 @@ export default function AdminTimeOffPage() {
       setModalInfo({
         currency, dailyRate, paid: isPaidLeaveType(selected.type), estPay: dailyRate * wd,
         vlUsed, slUsed,
-        vlLimit: Number(u?.annual_pto_days ?? 15), slLimit: Number(u?.annual_sick_days ?? 10),
+        vlLimit: allowance.vl + credit.vl, slLimit: allowance.sl + credit.sl,
         teamOverlap, blackout, periods: payPeriodsSpanned(selected.start_date, selected.end_date),
       });
     })();
@@ -519,8 +610,8 @@ export default function AdminTimeOffPage() {
         {tab === 'balances' && (
           <div className="space-y-4">
             <div className="flex items-center justify-between">
-              <p className="text-xs text-gray-400">Leave balances for {new Date().getFullYear()} · approved requests only</p>
-              <button onClick={fetchBalances} className="text-xs text-gray-400 hover:text-gray-600 cursor-pointer flex items-center gap-1">
+              <p className="text-xs text-gray-400">Leave balances for {new Date().getFullYear()} · yearly allowance + credits − approved leave</p>
+              <button onClick={() => fetchBalances()} className="text-xs text-gray-400 hover:text-gray-600 cursor-pointer flex items-center gap-1">
                 <i className="ri-refresh-line text-xs"></i> Refresh
               </button>
             </div>
@@ -537,44 +628,60 @@ export default function AdminTimeOffPage() {
                 <table className="w-full text-sm">
                   <thead>
                     <tr className="border-b border-gray-100 bg-gray-50">
-                      {['Employee', 'VL Used', 'VL Left', 'SL Used', 'SL Left'].map(h => (
-                        <th key={h} className="text-left text-xs font-medium text-gray-400 px-4 py-3">{h}</th>
+                      {['Employee', 'VL Used', 'VL Left', 'SL Used', 'SL Left', ''].map((h, i) => (
+                        <th key={i} className="text-left text-xs font-medium text-gray-400 px-4 py-3">{h}</th>
                       ))}
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-gray-50">
                     {balances.map((b) => (
-                      <tr key={b.id} className="hover:bg-gray-50/50">
+                      <tr key={b.id} onClick={() => openManage(b)} className="hover:bg-gray-50/50 cursor-pointer">
                         <td className="px-4 py-3.5">
                           <div className="flex items-center gap-2.5">
                             <HubAvatar fullName={b.full_name || '?'} avatarUrl={b.avatar_url ?? null} size="w-7 h-7" />
                             <div>
                               <p className="text-sm font-medium text-[#111827]">{b.full_name}</p>
-                              {b.department && <p className="text-xs text-gray-400">{b.department}</p>}
+                              {(b.department || b.role !== 'contractor') && (
+                                <p className="text-xs text-gray-400">{b.department || (b.role === 'hr' ? 'HR' : 'Admin')}</p>
+                              )}
                             </div>
                           </div>
                         </td>
                         <td className="px-4 py-3.5">
                           <div className="flex items-center gap-2">
                             <div className="w-20 h-1.5 bg-gray-100 rounded-full overflow-hidden">
-                              <div className="h-full bg-sky-400 rounded-full" style={{ width: `${Math.min(100, (b.ptoUsed / b.ptoLimit) * 100)}%` }} />
+                              <div className="h-full bg-sky-400 rounded-full" style={{ width: `${b.vlTotal > 0 ? Math.min(100, (b.ptoUsed / b.vlTotal) * 100) : 0}%` }} />
                             </div>
-                            <span className="text-xs text-gray-600">{b.ptoUsed}<span className="text-gray-400">/{b.ptoLimit}</span></span>
+                            <span className="text-xs text-gray-600">{b.ptoUsed}<span className="text-gray-400">/{b.vlTotal}</span></span>
+                            {b.vlCredit !== 0 && (
+                              <span className={`text-[10px] font-semibold px-1.5 py-0.5 rounded ${b.vlCredit > 0 ? 'bg-emerald-50 text-emerald-700' : 'bg-rose-50 text-rose-700'}`} title="Credits added this year">{signedDays(b.vlCredit)}</span>
+                            )}
                           </div>
                         </td>
                         <td className="px-4 py-3.5">
-                          <span className={`text-sm font-semibold ${b.ptoLeft === 0 ? 'text-gray-300' : 'text-sky-600'}`}>{b.ptoLeft}d</span>
+                          <span className={`text-sm font-semibold ${b.ptoLeft < 0 ? 'text-rose-600' : b.ptoLeft === 0 ? 'text-gray-300' : 'text-sky-600'}`}>{b.ptoLeft}d</span>
                         </td>
                         <td className="px-4 py-3.5">
                           <div className="flex items-center gap-2">
                             <div className="w-16 h-1.5 bg-gray-100 rounded-full overflow-hidden">
-                              <div className="h-full bg-rose-400 rounded-full" style={{ width: `${Math.min(100, (b.sickUsed / b.sickLimit) * 100)}%` }} />
+                              <div className="h-full bg-rose-400 rounded-full" style={{ width: `${b.slTotal > 0 ? Math.min(100, (b.sickUsed / b.slTotal) * 100) : 0}%` }} />
                             </div>
-                            <span className="text-xs text-gray-600">{b.sickUsed}<span className="text-gray-400">/{b.sickLimit}</span></span>
+                            <span className="text-xs text-gray-600">{b.sickUsed}<span className="text-gray-400">/{b.slTotal}</span></span>
+                            {b.slCredit !== 0 && (
+                              <span className={`text-[10px] font-semibold px-1.5 py-0.5 rounded ${b.slCredit > 0 ? 'bg-emerald-50 text-emerald-700' : 'bg-rose-50 text-rose-700'}`} title="Credits added this year">{signedDays(b.slCredit)}</span>
+                            )}
                           </div>
                         </td>
                         <td className="px-4 py-3.5">
-                          <span className={`text-sm font-semibold ${b.sickLeft === 0 ? 'text-gray-300' : 'text-rose-600'}`}>{b.sickLeft}d</span>
+                          <span className={`text-sm font-semibold ${b.sickLeft < 0 ? 'text-rose-600' : b.sickLeft === 0 ? 'text-gray-300' : 'text-rose-600'}`}>{b.sickLeft}d</span>
+                        </td>
+                        <td className="px-4 py-3.5 text-right">
+                          <button
+                            onClick={(e) => { e.stopPropagation(); openManage(b); }}
+                            className="text-xs font-medium text-[#1c2b3a] border border-gray-200 hover:bg-gray-50 rounded-lg px-2.5 py-1.5 cursor-pointer whitespace-nowrap"
+                          >
+                            <i className="ri-edit-line mr-1"></i>Edit / add
+                          </button>
                         </td>
                       </tr>
                     ))}
@@ -586,6 +693,144 @@ export default function AdminTimeOffPage() {
           </div>
         )}
       </div>
+
+      {/* Leave credits modal: yearly allowance, add/remove credits, history */}
+      {managing && (
+        <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/40 sm:p-4" onClick={() => setManagingId(null)}>
+          <div className="bg-white rounded-t-2xl sm:rounded-2xl w-full sm:max-w-md max-h-[90vh] overflow-y-auto" onClick={(e) => e.stopPropagation()}>
+            <div className="flex items-center justify-between p-5 border-b border-gray-100">
+              <div className="flex items-center gap-2.5">
+                <HubAvatar fullName={managing.full_name || '?'} avatarUrl={managing.avatar_url} size="w-8 h-8" />
+                <div>
+                  <h2 className="font-semibold text-[#111827]">{managing.full_name}</h2>
+                  <p className="text-xs text-gray-400 mt-0.5">
+                    VL {managing.ptoLeft} of {managing.vlTotal} left · SL {managing.sickLeft} of {managing.slTotal} left
+                  </p>
+                </div>
+              </div>
+              <button onClick={() => setManagingId(null)} className="text-gray-400 hover:text-gray-600 cursor-pointer w-7 h-7 flex items-center justify-center">
+                <i className="ri-close-line text-lg"></i>
+              </button>
+            </div>
+
+            <div className="p-5 space-y-6">
+              {/* Yearly allowance */}
+              <div className="space-y-2">
+                <div>
+                  <p className="text-sm font-semibold text-[#111827]">Yearly allowance</p>
+                  <p className="text-xs text-gray-400">Their standing number of days each year.</p>
+                </div>
+                <div className="flex items-end gap-2">
+                  {(['vl', 'sl'] as const).map((k) => (
+                    <label key={k} className="flex-1 space-y-1">
+                      <span className="text-xs font-medium text-gray-600">{k === 'vl' ? 'Vacation (VL)' : 'Sick (SL)'}</span>
+                      <input
+                        type="number" min={0} max={365} step={1} inputMode="numeric"
+                        value={allowanceForm[k]}
+                        onChange={(e) => setAllowanceForm({ ...allowanceForm, [k]: e.target.value })}
+                        className="w-full px-3 py-2 text-sm border border-gray-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#1c2b3a]/30 focus:border-[#1c2b3a]"
+                      />
+                    </label>
+                  ))}
+                  <button
+                    onClick={saveAllowance}
+                    disabled={creditSaving !== null || (Number(allowanceForm.vl) === managing.vlAllowance && Number(allowanceForm.sl) === managing.slAllowance)}
+                    className="px-4 py-2 text-sm font-medium bg-[#1c2b3a] text-white rounded-lg hover:bg-[#2a3d50] disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed whitespace-nowrap"
+                  >
+                    {creditSaving === 'allowance' ? 'Saving…' : 'Save'}
+                  </button>
+                </div>
+              </div>
+
+              {/* Add / remove credits */}
+              <div className="space-y-2">
+                <div>
+                  <p className="text-sm font-semibold text-[#111827]">Add or remove credits</p>
+                  <p className="text-xs text-gray-400">Counts for {new Date().getFullYear()} only. The employee sees the reason.</p>
+                </div>
+                <div className="flex gap-2">
+                  <div className="flex rounded-lg border border-gray-200 overflow-hidden text-xs font-medium">
+                    {(['vl', 'sl'] as const).map((k) => (
+                      <button key={k} onClick={() => setCreditForm({ ...creditForm, type: k })}
+                        className={`px-3 py-2 cursor-pointer ${creditForm.type === k ? 'bg-[#1c2b3a] text-white' : 'text-gray-600 hover:bg-gray-50'}`}>
+                        {k.toUpperCase()}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="flex rounded-lg border border-gray-200 overflow-hidden text-xs font-medium">
+                    {([1, -1] as const).map((sg) => (
+                      <button key={sg} onClick={() => setCreditForm({ ...creditForm, sign: sg })}
+                        className={`px-3 py-2 cursor-pointer ${creditForm.sign === sg ? (sg > 0 ? 'bg-emerald-600 text-white' : 'bg-rose-600 text-white') : 'text-gray-600 hover:bg-gray-50'}`}>
+                        {sg > 0 ? 'Add' : 'Remove'}
+                      </button>
+                    ))}
+                  </div>
+                  <input
+                    type="number" min={0.5} max={365} step={0.5} inputMode="decimal" placeholder="Days"
+                    value={creditForm.days}
+                    onChange={(e) => setCreditForm({ ...creditForm, days: e.target.value })}
+                    className="w-20 px-3 py-2 text-sm border border-gray-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#1c2b3a]/30 focus:border-[#1c2b3a]"
+                  />
+                </div>
+                <input
+                  type="text" placeholder="Reason, e.g. Dec 24 office closure" maxLength={200}
+                  value={creditForm.reason}
+                  onChange={(e) => setCreditForm({ ...creditForm, reason: e.target.value })}
+                  onKeyDown={(e) => { if (e.key === 'Enter') addCredit(); }}
+                  className="w-full px-3 py-2 text-sm border border-gray-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#1c2b3a]/30 focus:border-[#1c2b3a]"
+                />
+                <button
+                  onClick={addCredit}
+                  disabled={creditSaving !== null}
+                  className="w-full px-4 py-2 text-sm font-medium bg-[#1c2b3a] text-white rounded-lg hover:bg-[#2a3d50] disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
+                >
+                  {creditSaving === 'credit' ? 'Saving…'
+                    : `${creditForm.sign > 0 ? 'Add' : 'Remove'} ${creditForm.days || '…'} ${creditForm.type.toUpperCase()} day${Number(creditForm.days) === 1 ? '' : 's'}`}
+                </button>
+              </div>
+
+              {creditError && <p className="text-xs text-rose-600">{creditError}</p>}
+
+              {/* History */}
+              <div className="space-y-2">
+                <p className="text-sm font-semibold text-[#111827]">History · {new Date().getFullYear()}</p>
+                {managing.history.length === 0 ? (
+                  <p className="text-xs text-gray-400">No changes yet this year.</p>
+                ) : (
+                  <ul className="divide-y divide-gray-50 border border-gray-100 rounded-lg">
+                    {managing.history.map((a) => (
+                      <li key={a.id} className="flex items-start justify-between gap-3 px-3 py-2.5">
+                        <div className="min-w-0">
+                          <p className="text-xs text-gray-700">
+                            {a.kind === 'allowance' ? (
+                              <>Yearly {a.leave_type.toUpperCase()} allowance <span className="font-semibold">{a.from_days} → {a.to_days}</span></>
+                            ) : (
+                              <><span className={`font-semibold ${a.days > 0 ? 'text-emerald-600' : 'text-rose-600'}`}>{signedDays(Number(a.days))} {a.leave_type.toUpperCase()}</span> · {a.reason}</>
+                            )}
+                          </p>
+                          <p className="text-[11px] text-gray-400">
+                            {(a.created_by && names[a.created_by]) || 'Someone'} · {new Date(a.created_at).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })}
+                          </p>
+                        </div>
+                        {a.kind === 'credit' && (
+                          <button
+                            onClick={() => removeCredit(a)}
+                            disabled={creditSaving !== null}
+                            title="Delete this credit"
+                            className="text-gray-300 hover:text-rose-600 cursor-pointer disabled:opacity-40 shrink-0"
+                          >
+                            <i className={creditSaving === a.id ? 'ri-loader-4-line animate-spin' : 'ri-delete-bin-line'}></i>
+                          </button>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Review modal */}
       {selected && (

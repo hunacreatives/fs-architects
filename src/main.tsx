@@ -3,6 +3,9 @@ import './i18n'
 import { createRoot } from 'react-dom/client'
 import './index.css'
 import App from './App.tsx'
+import { registerServiceWorker } from './lib/swUpdate'
+
+registerServiceWorker()
 
 // Deep-link handoff from the service worker: when a push notification is
 // clicked and the SW can't navigate the window itself (uncontrolled client),

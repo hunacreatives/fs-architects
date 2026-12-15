@@ -63,6 +63,7 @@ export default defineConfig({
     }),
     VitePWA({
       registerType: 'autoUpdate',
+      injectRegister: false, // registered in src/lib/swUpdate.ts (controls when updates apply)
       strategies: 'injectManifest',
       srcDir: 'src',
       filename: 'sw.ts',

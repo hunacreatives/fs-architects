@@ -17,6 +17,12 @@ registerRoute(new NavigationRoute(createHandlerBoundToURL('index.html')));
 // as a black/stuck screen until a manual reload.
 self.addEventListener('activate', (event) => event.waitUntil(self.clients.claim()));
 
+// The page asks to switch only at safe moments (startup, page change, tab
+// hidden) and reloads right after — see src/lib/swUpdate.ts.
+self.addEventListener('message', (event) => {
+  if (event.data?.type === 'SKIP_WAITING') self.skipWaiting();
+});
+
 self.addEventListener('push', (event: PushEvent) => {
   let data: { title?: string; body?: string; url?: string } = {};
   try { data = event.data?.json() ?? {}; } catch { data = { body: event.data?.text() }; }
